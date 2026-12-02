@@ -72,7 +72,7 @@ def get_filtered_records(
 
     yarn_purchases = serialize_rows(
         f"""
-        SELECT date, invoice_number, yarn_type, yarn_weight_kg, notes
+        SELECT id, date, invoice_number, yarn_type, yarn_weight_kg, notes, created_at
         FROM yarn_purchases{where_clause}
         ORDER BY date ASC, id ASC
         """,
@@ -81,6 +81,7 @@ def get_filtered_records(
     processing_records = serialize_rows(
         f"""
         SELECT
+            id,
             date,
             challan_number,
             yarn_consumed_kg,
@@ -90,7 +91,8 @@ def get_filtered_records(
             CASE destination
                 WHEN 'raymons' THEN 'Raymons Finishing Mills'
                 ELSE 'Sai Leela'
-            END AS destination_label
+            END AS destination_label,
+            created_at
         FROM processing_records{where_clause}
         ORDER BY date ASC, id ASC
         """,
@@ -100,7 +102,7 @@ def get_filtered_records(
         dyeing_balance_map = compute_dyeing_balance_map(connection)
         dyeing_rows = connection.execute(
             f"""
-            SELECT id, date, challan_number, fabric_dyed_meters, remarks, balance_meters
+            SELECT id, date, challan_number, fabric_dyed_meters, remarks, balance_meters, created_at
             FROM dyeing_records{where_clause}
             ORDER BY date ASC, id ASC
             """,
@@ -108,11 +110,13 @@ def get_filtered_records(
         ).fetchall()
     dyeing_records = [
         {
+            "id": row["id"],
             "date": row["date"],
             "challan_number": row["challan_number"],
             "fabric_dyed_meters": row["fabric_dyed_meters"],
             "remarks": row["remarks"],
             "balance_meters": dyeing_balance_map.get(row["id"], row["balance_meters"]),
+            "created_at": row["created_at"],
         }
         for row in dyeing_rows
     ]
@@ -122,7 +126,7 @@ def get_filtered_records(
         )
         raymons_rows = connection.execute(
             f"""
-            SELECT id, date, challan_number, fabric_dyed_meters, remarks, balance_meters
+            SELECT id, date, challan_number, fabric_dyed_meters, remarks, balance_meters, created_at
             FROM raymons_dyeing_records{where_clause}
             ORDER BY date ASC, id ASC
             """,
@@ -130,23 +134,27 @@ def get_filtered_records(
         ).fetchall()
     raymons_dyeing_records = [
         {
+            "id": row["id"],
             "date": row["date"],
             "challan_number": row["challan_number"],
             "fabric_dyed_meters": row["fabric_dyed_meters"],
             "remarks": row["remarks"],
             "balance_meters": raymons_balance_map.get(row["id"], row["balance_meters"]),
+            "created_at": row["created_at"],
         }
         for row in raymons_rows
     ]
     direct_processing_records = serialize_rows(
         f"""
         SELECT
+            id,
             date,
             challan_number,
             yarn_consumed_kg,
             wastage_kg,
             (yarn_consumed_kg + wastage_kg) AS net_consumed_yarn_kg,
-            fabric_produced_meters
+            fabric_produced_meters,
+            created_at
         FROM direct_processing_records{where_clause}
         ORDER BY date ASC, id ASC
         """,
@@ -154,7 +162,7 @@ def get_filtered_records(
     )
     sagar_receipts = serialize_rows(
         f"""
-        SELECT date, challan_number, fabric_type, meters
+        SELECT id, date, challan_number, fabric_type, meters, source_table, source_record_id, created_at
         FROM sagar_receipts{where_clause}
         ORDER BY date ASC, id ASC
         """,

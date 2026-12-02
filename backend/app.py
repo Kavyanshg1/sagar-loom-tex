@@ -47,6 +47,7 @@ from services import (
     get_user_count,
     get_admin_settings,
     get_filtered_records,
+    build_date_filters,
     get_dashboard,
     is_password_set,
     set_initial_stock,
@@ -193,6 +194,103 @@ def create_report_table(
     return table
 
 
+def row_is_in_export_range(row: dict, start_date: str | None, end_date: str | None) -> bool:
+    row_date = str(row.get("date") or "")
+    return (not start_date or row_date >= start_date) and (not end_date or row_date <= end_date)
+
+
+def build_yarn_ledger_rows(
+    purchases: list[dict],
+    processing_records: list[dict],
+    yarn_type: str,
+    opening_balance: float,
+    start_date: str | None,
+    end_date: str | None,
+) -> list[dict]:
+    events = []
+    events.extend(
+        (row, 0, "incoming")
+        for row in purchases
+        if row.get("yarn_type") == yarn_type
+    )
+    events.extend((row, 1, "outgoing") for row in processing_records)
+    events.sort(
+        key=lambda item: (
+            str(item[0].get("date") or ""),
+            str(item[0].get("created_at") or ""),
+            item[1],
+            int(item[0].get("id") or 0),
+        )
+    )
+
+    balance = round(float(opening_balance or 0), 2)
+    rows = []
+    for record, _, flow in events:
+        incoming = float(record.get("yarn_weight_kg") or 0) if flow == "incoming" else 0
+        consumed = float(record.get("yarn_consumed_kg") or 0) if flow == "outgoing" else 0
+        wastage = float(record.get("wastage_kg") or 0) if flow == "outgoing" else 0
+        outgoing = round(consumed + wastage, 2) if flow == "outgoing" else 0
+        balance = round(balance + incoming - outgoing, 2)
+        row = {
+            "date": record.get("date", ""),
+            "flow_direction": "Incoming" if flow == "incoming" else "Outgoing",
+            "reference_number": record.get("invoice_number") if flow == "incoming" else record.get("challan_number"),
+            "incoming_kg": incoming or "",
+            "consumed_kg": consumed or "",
+            "outgoing_kg": outgoing or "",
+            "fabric_meters": record.get("fabric_produced_meters", "") if flow == "outgoing" else "",
+            "balance_kg": balance,
+            "destination_label": record.get("destination_label", "") if flow == "outgoing" else "",
+            "notes": record.get("notes", "") if flow == "incoming" else f"Wastage {wastage} kg",
+        }
+        if row_is_in_export_range(row, start_date, end_date):
+            rows.append(row)
+    return rows
+
+
+def build_fabric_ledger_rows(
+    processing_records: list[dict],
+    dyeing_records: list[dict],
+    destination_label: str,
+    opening_balance: float,
+    start_date: str | None,
+    end_date: str | None,
+) -> list[dict]:
+    events = [
+        (row, 0, "incoming")
+        for row in processing_records
+        if row.get("destination_label") == destination_label
+    ]
+    events.extend((row, 1, "outgoing") for row in dyeing_records)
+    events.sort(
+        key=lambda item: (
+            str(item[0].get("date") or ""),
+            str(item[0].get("created_at") or ""),
+            item[1],
+            int(item[0].get("id") or 0),
+        )
+    )
+
+    balance = round(float(opening_balance or 0), 2)
+    rows = []
+    for record, _, flow in events:
+        incoming = float(record.get("fabric_produced_meters") or 0) if flow == "incoming" else 0
+        outgoing = float(record.get("fabric_dyed_meters") or 0) if flow == "outgoing" else 0
+        balance = round(balance + incoming - outgoing, 2)
+        row = {
+            "date": record.get("date", ""),
+            "flow_direction": "Incoming" if flow == "incoming" else "Outgoing",
+            "reference_number": record.get("challan_number", ""),
+            "incoming_meters": incoming or "",
+            "outgoing_meters": outgoing or "",
+            "balance_meters": balance,
+            "remarks": "From Shubham White Yarn" if flow == "incoming" else record.get("remarks", ""),
+        }
+        if row_is_in_export_range(row, start_date, end_date):
+            rows.append(row)
+    return rows
+
+
 def draw_pdf_header(canvas, doc):
     canvas.saveState()
     if LOGO_PATH.exists():
@@ -305,8 +403,14 @@ def export_pdf():
 
     try:
         report_data = get_filtered_records(range_type, start_date, end_date)
+        full_report_data = get_filtered_records("lifetime")
+        _, range_params, _ = build_date_filters(range_type, start_date, end_date)
     except ValueError as exc:
         return error(str(exc))
+
+    range_start = range_params[0] if range_params else None
+    range_end = range_params[1] if range_params else None
+    dashboard = get_dashboard()
 
     buffer = BytesIO()
     pagesize = landscape(A4)
@@ -315,8 +419,15 @@ def export_pdf():
     top_margin = 1.15 * inch
     bottom_margin = 0.6 * inch
     gutter = 0.3 * inch
-    usable_width = pagesize[0] - left_margin - right_margin - gutter
-    frame_width = usable_width / 2
+    ledger_tabs = {
+        "Shubham White Yarn",
+        "Shubham Black Yarn",
+        "Sai Leela Processors",
+        "Raymons Finishing Mills",
+    }
+    use_full_width = selected_tab in ledger_tabs or selected_tab in (None, "")
+    usable_width = pagesize[0] - left_margin - right_margin - (0 if use_full_width else gutter)
+    frame_width = usable_width if use_full_width else usable_width / 2
     frame_height = pagesize[1] - top_margin - bottom_margin
 
     doc = BaseDocTemplate(
@@ -331,10 +442,14 @@ def export_pdf():
         [
             PageTemplate(
                 id="two-column-report",
-                frames=[
-                    Frame(left_margin, bottom_margin, frame_width, frame_height, id="col-1"),
-                    Frame(left_margin + frame_width + gutter, bottom_margin, frame_width, frame_height, id="col-2"),
-                ],
+                frames=(
+                    [Frame(left_margin, bottom_margin, frame_width, frame_height, id="full-width")]
+                    if use_full_width
+                    else [
+                        Frame(left_margin, bottom_margin, frame_width, frame_height, id="col-1"),
+                        Frame(left_margin + frame_width + gutter, bottom_margin, frame_width, frame_height, id="col-2"),
+                    ]
+                ),
                 onPage=draw_pdf_header,
             )
         ]
@@ -384,21 +499,21 @@ def export_pdf():
     stock_summary_map = {
         "Shubham White Yarn": (
             "Opening Stock",
-            f"{get_dashboard()['initial_white_yarn_stock_kg']} kg",
+            f"{dashboard['initial_white_yarn_stock_kg']} kg",
             "Current Stock",
-            f"{get_dashboard()['white_yarn_with_shubham_kg']} kg",
+            f"{dashboard['white_yarn_with_shubham_kg']} kg",
         ),
         "Shubham Black Yarn": (
             "Opening Stock",
-            f"{get_dashboard()['initial_black_yarn_stock_kg']} kg",
+            f"{dashboard['initial_black_yarn_stock_kg']} kg",
             "Current Stock",
-            f"{get_dashboard()['black_yarn_with_shubham_kg']} kg",
+            f"{dashboard['black_yarn_with_shubham_kg']} kg",
         ),
         "Sai Leela Processors": (
             "Opening Stock",
-            f"{get_dashboard()['initial_white_fabric_stock_meters']} m",
+            f"{dashboard['initial_white_fabric_stock_meters']} m",
             "Current Stock",
-            f"{get_dashboard()['white_fabric_with_sai_meters']} m",
+            f"{dashboard['white_fabric_with_sai_meters']} m",
         ),
     }
 
@@ -429,62 +544,66 @@ def export_pdf():
     if include_tab("Shubham White Yarn"):
         story.append(Paragraph("2. Shubham White Yarn (Sai Leela / Raymons)", section_style))
         append_stock_summary("Shubham White Yarn")
+        white_ledger_rows = build_yarn_ledger_rows(
+            full_report_data["yarn_purchases"],
+            full_report_data["processing_records"],
+            "white",
+            dashboard["initial_white_yarn_stock_kg"],
+            range_start,
+            range_end,
+        )
         story.append(
             create_report_table(
                 format_table_data(
                     [
                         "Date",
-                        "Challan Number",
-                        "Yarn Consumed (kg)",
-                        "Wastage (kg)",
-                        "Net Consumed Yarn (kg)",
-                        "Fabric Produced (meters)",
-                        "Fabric Sent To",
+                        "Flow",
+                        "Reference",
+                        "In (kg)",
+                        "Used (kg)",
+                        "Out (kg)",
+                        "Fabric (m)",
+                        "Bal (kg)",
+                        "Sent To",
+                        "Notes",
                     ],
-                    report_data["processing_records"],
+                    white_ledger_rows,
                     [
                         "date",
-                        "challan_number",
-                        "yarn_consumed_kg",
-                        "wastage_kg",
-                        "net_consumed_yarn_kg",
-                        "fabric_produced_meters",
+                        "flow_direction",
+                        "reference_number",
+                        "incoming_kg",
+                        "consumed_kg",
+                        "outgoing_kg",
+                        "fabric_meters",
+                        "balance_kg",
                         "destination_label",
+                        "notes",
                     ],
                 ),
-                [0.6 * inch, 0.8 * inch, 0.7 * inch, 0.6 * inch, 0.85 * inch, 0.85 * inch, 0.8 * inch],
-                "outgoing",
+                [0.75 * inch, 0.75 * inch, 0.95 * inch, 1.0 * inch, 1.2 * inch, 1.15 * inch, 0.8 * inch, 1.0 * inch, 1.35 * inch, 1.15 * inch],
             )
         )
         story.append(Spacer(1, 12))
 
     if include_tab("Raymons Finishing Mills"):
-        raymons_rows = [
-            row for row in report_data["processing_records"]
-            if row.get("destination_label") == "Raymons Finishing Mills"
-        ]
         story.append(Paragraph("3. Raymons Finishing Mills - White Fabric", section_style))
-        story.append(
-            create_report_table(
-                format_table_data(
-                    ["Date", "Challan Number", "Incoming White Fabric (meters)"],
-                    raymons_rows,
-                    ["date", "challan_number", "fabric_produced_meters"],
-                ),
-                [1.0 * inch, 1.5 * inch, 1.8 * inch],
-                "incoming",
-            )
+        raymons_ledger_rows = build_fabric_ledger_rows(
+            full_report_data["processing_records"],
+            full_report_data["raymons_dyeing_records"],
+            "Raymons Finishing Mills",
+            0,
+            range_start,
+            range_end,
         )
-        story.append(Spacer(1, 8))
         story.append(
             create_report_table(
                 format_table_data(
-                    ["Date", "Challan Number", "Fabric Dyed / Sent To Sagar (meters)", "Remarks"],
-                    report_data["raymons_dyeing_records"],
-                    ["date", "challan_number", "fabric_dyed_meters", "remarks"],
+                    ["Date", "Flow", "Reference", "In (m)", "Out (m)", "Balance (m)", "Remarks"],
+                    raymons_ledger_rows,
+                    ["date", "flow_direction", "reference_number", "incoming_meters", "outgoing_meters", "balance_meters", "remarks"],
                 ),
-                [0.9 * inch, 1.2 * inch, 1.7 * inch, 2.0 * inch],
-                "outgoing",
+                [1.1 * inch, 0.9 * inch, 1.45 * inch, 1.45 * inch, 1.45 * inch, 1.4 * inch, 2.1 * inch],
             )
         )
         story.append(Spacer(1, 12))
@@ -492,29 +611,42 @@ def export_pdf():
     if include_tab("Shubham Black Yarn"):
         story.append(Paragraph("4. Shubham Black Yarn (Direct To Sagar Loom Tex)", section_style))
         append_stock_summary("Shubham Black Yarn")
+        black_ledger_rows = build_yarn_ledger_rows(
+            full_report_data["yarn_purchases"],
+            full_report_data["direct_processing_records"],
+            "black",
+            dashboard["initial_black_yarn_stock_kg"],
+            range_start,
+            range_end,
+        )
         story.append(
             create_report_table(
                 format_table_data(
                     [
                         "Date",
-                        "Challan Number",
-                        "Yarn Consumed (kg)",
-                        "Wastage (kg)",
-                        "Net Consumed Yarn (kg)",
-                        "Fabric Produced (meters)",
+                        "Flow",
+                        "Reference",
+                        "In (kg)",
+                        "Used (kg)",
+                        "Out (kg)",
+                        "Fabric (m)",
+                        "Bal (kg)",
+                        "Notes",
                     ],
-                    report_data["direct_processing_records"],
+                    black_ledger_rows,
                     [
                         "date",
-                        "challan_number",
-                        "yarn_consumed_kg",
-                        "wastage_kg",
-                        "net_consumed_yarn_kg",
-                        "fabric_produced_meters",
+                        "flow_direction",
+                        "reference_number",
+                        "incoming_kg",
+                        "consumed_kg",
+                        "outgoing_kg",
+                        "fabric_meters",
+                        "balance_kg",
+                        "notes",
                     ],
                 ),
-                [0.65 * inch, 0.9 * inch, 0.8 * inch, 0.7 * inch, 0.95 * inch, 1.0 * inch],
-                "outgoing",
+                [0.8 * inch, 0.8 * inch, 1.15 * inch, 1.1 * inch, 1.2 * inch, 1.2 * inch, 1.0 * inch, 1.1 * inch, 1.5 * inch],
             )
         )
         story.append(Spacer(1, 12))
@@ -522,15 +654,22 @@ def export_pdf():
     if include_tab("Sai Leela Processors"):
         story.append(Paragraph("5. Dyeing Records (Sai Leela Processors)", section_style))
         append_stock_summary("Sai Leela Processors")
+        sai_ledger_rows = build_fabric_ledger_rows(
+            full_report_data["processing_records"],
+            full_report_data["dyeing_records"],
+            "Sai Leela",
+            dashboard["initial_white_fabric_stock_meters"],
+            range_start,
+            range_end,
+        )
         story.append(
             create_report_table(
                 format_table_data(
-                    ["Date", "Challan Number", "Fabric Dyed (meters)", "Remarks", "Balance (meters)"],
-                    report_data["dyeing_records"],
-                    ["date", "challan_number", "fabric_dyed_meters", "remarks", "balance_meters"],
+                    ["Date", "Flow", "Reference", "In (m)", "Out (m)", "Balance (m)", "Remarks"],
+                    sai_ledger_rows,
+                    ["date", "flow_direction", "reference_number", "incoming_meters", "outgoing_meters", "balance_meters", "remarks"],
                 ),
-                [0.7 * inch, 0.95 * inch, 0.9 * inch, 1.45 * inch, 0.85 * inch],
-                "outgoing",
+                [1.1 * inch, 0.9 * inch, 1.45 * inch, 1.45 * inch, 1.45 * inch, 1.4 * inch, 2.1 * inch],
             )
         )
         story.append(Spacer(1, 12))
